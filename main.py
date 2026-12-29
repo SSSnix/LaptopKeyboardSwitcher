@@ -1,28 +1,33 @@
-import customtkinter as ctk
-import winreg
 import ctypes
-import sys
 import os
+import subprocess
+import sys
 import threading
+import winreg
+from ctypes import wintypes
 from tkinter import messagebox
-from typing import List, Tuple, Optional
+from typing import List, Optional, Tuple
 
-# --- Constants ---
+import customtkinter as ctk
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
 REG_PATH = r"SYSTEM\CurrentControlSet\Services\i8042prt"
 REG_VALUE_NAME = "Start"
-SERVICE_ENABLED = 3      # SERVICE_DEMAND_START
-SERVICE_DISABLED = 4     # SERVICE_DISABLED
 
-# WinAPI Constants for Raw Input
+SERVICE_ENABLED = 3       # SERVICE_DEMAND_START
+SERVICE_DISABLED = 4      # SERVICE_DISABLED
+
 RIDI_DEVICENAME = 0x20000007
 RIM_TYPEKEYBOARD = 1
+UINT_ERROR = 0xFFFFFFFF
 
-# Reboot flags
-EWX_REBOOT = 0x00000002
-EWX_FORCEIFHUNG = 0x00000010
-EWX_HYBRID_SHUTDOWN = 0x00400000  # Fast Startup support
+APP_ID = "sssnix.KB-Switcher.v1.2"
 
-# Localization (Easy to extend)
+
 STRINGS = {
     "en": {
         "title": "KB-Switcher",
@@ -33,13 +38,22 @@ STRINGS = {
         "switch_off": "Disabled",
         "hint": "Reboot required to apply changes",
         "working": "Working...",
-        "warn_title": "Warning!",
-        "warn_text": "Only {count} external keyboard(s) detected:\n{devices}\n\nIf these are just mice or macro pads, you won't be able to type!\nProceed with disabling internal keyboard?",
-        "no_ext_kb": "No external keyboards detected.",
-        "error_admin": "Administrator rights required!\nPlease run the app as Administrator.",
-        "error_registry": "Failed to access registry:\n{error}",
-        "reboot_prompt": "A reboot is required to apply changes.\nReboot now?",
+        "warn_title": "Warning",
+        "warn_text": (
+            "Only {count} external keyboard device(s) detected:\n{devices}\n\n"
+            "Device detection is not perfect. The list may include keyboard "
+            "interfaces rather than separate physical keyboards.\n\n"
+            "If you do not have a working external keyboard, you may lose "
+            "the ability to type.\n\nProceed with disabling the internal "
+            "PS/2 keyboard driver?"
+        ),
+        "no_ext_kb": "No external keyboard devices detected.",
+        "error_admin": "Administrator rights are required. Run the app as Administrator.",
+        "error_registry": "Could not access the registry:\n{error}",
+        "reboot_prompt": "A reboot is required to apply this change.\nReboot now?",
         "rebooting": "Rebooting...",
+        "uac_failed": "Could not request administrator permissions.",
+        "uac_cancelled": "Administrator permission was not granted.",
     },
     "ru": {
         "title": "KB-Switcher",
@@ -48,195 +62,306 @@ STRINGS = {
         "status_disabled": "○ ОТКЛЮЧЕНА",
         "switch_on": "Включена",
         "switch_off": "Выключена",
-        "hint": "Требуется перезагрузка для применения",
+        "hint": "Для применения изменений требуется перезагрузка",
         "working": "Выполнение...",
-        "warn_title": "Внимание!",
-        "warn_text": "Обнаружено {count} внешних клавиатур(ы):\n{devices}\n\nЕсли это мыши или макропэды, ввод станет невозможен!\nПродолжить отключение встроенной клавиатуры?",
-        "no_ext_kb": "Внешние клавиатуры не обнаружены.",
-        "error_admin": "Требуются права администратора!\nЗапустите приложение от имени администратора.",
-        "error_registry": "Ошибка доступа к реестру:\n{error}",
+        "warn_title": "Внимание",
+        "warn_text": (
+            "Обнаружено внешних клавиатурных устройств: {count}\n{devices}\n\n"
+            "Обнаружение не абсолютно точное: в списке могут быть отдельные "
+            "интерфейсы клавиатуры, а не отдельные физические устройства.\n\n"
+            "Если у вас нет работающей внешней клавиатуры, вы можете потерять "
+            "возможность вводить текст.\n\n"
+            "Продолжить отключение драйвера встроенной PS/2-клавиатуры?"
+        ),
+        "no_ext_kb": "Внешние клавиатурные устройства не обнаружены.",
+        "error_admin": "Требуются права администратора. Запустите приложение от имени администратора.",
+        "error_registry": "Не удалось получить доступ к реестру:\n{error}",
         "reboot_prompt": "Для применения изменений требуется перезагрузка.\nПерезагрузить сейчас?",
         "rebooting": "Перезагрузка...",
-    }
+        "uac_failed": "Не удалось запросить права администратора.",
+        "uac_cancelled": "Права администратора не были предоставлены.",
+    },
 }
 
-# Detect system language for default (simple heuristic)
-DEFAULT_LANG = "ru" if "ru" in (os.getenv("LANG", "") + os.getenv("LANGUAGE", "")).lower() else "en"
+
+def detect_language() -> str:
+    """Use the Windows UI language; fall back to environment variables."""
+    try:
+        lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+        if lang_id & 0x03FF == 0x19:  # LANG_RUSSIAN
+            return "ru"
+    except Exception:
+        pass
+
+    env_language = (os.getenv("LANG", "") + os.getenv("LANGUAGE", "")).lower()
+    return "ru" if env_language.startswith("ru") or "ru_" in env_language else "en"
+
+
+DEFAULT_LANG = detect_language()
 
 
 def resource_path(relative_path: str) -> str:
-    """Get absolute path to resource, works for dev and for PyInstaller"""
-    try:
-        base_path = sys._MEIPASS  # type: ignore
-    except Exception:
-        base_path = os.path.abspath(".")
+    """Return a resource path for development and PyInstaller builds."""
+    base_path = getattr(sys, "_MEIPASS", os.path.abspath("."))
     return os.path.join(base_path, relative_path)
 
 
 def is_admin() -> bool:
     try:
-        return ctypes.windll.shell32.IsUserAnAdmin()
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
 
 
-def set_app_id():
-    myappid = 'sssnix.KB-Switcher.v1.2'
+def set_app_id() -> None:
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     except Exception:
         pass
 
 
+def relaunch_as_admin() -> bool:
+    """
+    Relaunch the current script or frozen EXE with an elevated token.
+    Returns False if the elevation request could not be started.
+    """
+    shell_execute = ctypes.windll.shell32.ShellExecuteW
+    shell_execute.argtypes = [
+        wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+        wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int
+    ]
+    shell_execute.restype = wintypes.HINSTANCE
+
+    if getattr(sys, "frozen", False):
+        executable = sys.executable
+        parameters = subprocess.list2cmdline(sys.argv[1:])
+    else:
+        executable = sys.executable
+        if os.path.basename(executable).lower() == "python.exe":
+            executable = os.path.join(os.path.dirname(executable), "pythonw.exe")
+        script_path = os.path.abspath(sys.argv[0])
+        parameters = subprocess.list2cmdline([script_path, *sys.argv[1:]])
+
+    result = shell_execute(None, "runas", executable, parameters, None, 1)
+    return int(result) > 32
+
+
+# ---------------------------------------------------------------------------
+# Raw Input structures and API declarations
+# ---------------------------------------------------------------------------
+
+class RAWINPUTDEVICELIST(ctypes.Structure):
+    _fields_ = [
+        ("hDevice", wintypes.HANDLE),
+        ("dwType", wintypes.DWORD),
+    ]
+
+
+def _configure_raw_input_api():
+    user32 = ctypes.windll.user32
+
+    user32.GetRawInputDeviceList.argtypes = [
+        ctypes.POINTER(RAWINPUTDEVICELIST),
+        ctypes.POINTER(wintypes.UINT),
+        wintypes.UINT,
+    ]
+    user32.GetRawInputDeviceList.restype = wintypes.UINT
+
+    user32.GetRawInputDeviceInfoW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.UINT,
+        wintypes.LPVOID,
+        ctypes.POINTER(wintypes.UINT),
+    ]
+    user32.GetRawInputDeviceInfoW.restype = wintypes.UINT
+
+    return user32
+
+
+# ---------------------------------------------------------------------------
+# System operations
+# ---------------------------------------------------------------------------
+
 class KeyboardService:
-    """Encapsulates low-level system interactions (Registry, WinAPI)."""
+    """Registry and Windows Raw Input operations."""
 
     @staticmethod
     def get_keyboard_status() -> bool:
-        """Returns True if keyboard service is enabled (Start != 4)."""
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, REG_PATH, 0, winreg.KEY_READ) as key:
-                value, _ = winreg.QueryValueEx(key, REG_VALUE_NAME)
-                return value != SERVICE_DISABLED
-        except FileNotFoundError:
-            return True  # Default to enabled if key missing
-        except Exception:
-            return True
+        """True means the i8042prt service is not explicitly disabled."""
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, REG_PATH, 0, winreg.KEY_READ
+        ) as key:
+            value, value_type = winreg.QueryValueEx(key, REG_VALUE_NAME)
+
+        if value_type != winreg.REG_DWORD:
+            raise OSError(f"Unexpected registry type for {REG_VALUE_NAME}: {value_type}")
+
+        return value != SERVICE_DISABLED
 
     @staticmethod
     def set_keyboard_state(enabled: bool) -> Tuple[bool, Optional[str]]:
-        """Sets keyboard service start type. Returns (success, error_message)."""
-        value_to_set = SERVICE_ENABLED if enabled else SERVICE_DISABLED
+        value = SERVICE_ENABLED if enabled else SERVICE_DISABLED
+
         try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
-                winreg.SetValueEx(key, REG_VALUE_NAME, 0, winreg.REG_DWORD, value_to_set)
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE, REG_PATH, 0, winreg.KEY_SET_VALUE
+            ) as key:
+                winreg.SetValueEx(
+                    key, REG_VALUE_NAME, 0, winreg.REG_DWORD, value
+                )
             return True, None
-        except PermissionError:
-            return False, "Permission denied. Run as Administrator."
-        except Exception as e:
-            return False, str(e)
+        except Exception as exc:
+            return False, str(exc)
 
     @staticmethod
     def get_external_keyboards() -> List[str]:
         """
-        Uses Raw Input API (GetRawInputDeviceList) to list active HID Keyboards.
-        Fast, no WMI dependency. Returns list of device names/paths.
+        Enumerate Raw Input keyboard devices and return likely USB/HID devices.
+        This is a precautionary check, not a guaranteed physical-device detector.
         """
-        devices = []
+        devices: List[str] = []
+        seen = set()
+
         try:
-            # --- 1. Get Device Count ---
-            n_devices = ctypes.c_uint(0)
-            # FIX: cbSize must be sizeof(RAWINPUTDEVICELIST), not sizeof(HANDLE)
-            rid_size = ctypes.sizeof(ctypes.wintypes.RAWINPUTDEVICELIST)
-            
-            result = ctypes.windll.user32.GetRawInputDeviceList(
-                None, 
-                ctypes.byref(n_devices), 
-                rid_size
+            user32 = _configure_raw_input_api()
+            count = wintypes.UINT(0)
+            item_size = ctypes.sizeof(RAWINPUTDEVICELIST)
+
+            result = user32.GetRawInputDeviceList(
+                None, ctypes.byref(count), item_size
             )
-            if result == -1: # Function failed
-                # print(f"GetRawInputDeviceList (count) failed: {ctypes.GetLastError()}", file=sys.stderr)
-                return []
-            if n_devices.value == 0:
+            if result == UINT_ERROR or count.value == 0:
                 return []
 
-            # --- 2. Get Device List ---
-            p_raw_input_device_list = (ctypes.wintypes.RAWINPUTDEVICELIST * n_devices.value)()
-            got = ctypes.windll.user32.GetRawInputDeviceList(
-                ctypes.byref(p_raw_input_device_list),
-                ctypes.byref(n_devices),
-                rid_size
+            raw_devices = (RAWINPUTDEVICELIST * count.value)()
+            result = user32.GetRawInputDeviceList(
+                raw_devices, ctypes.byref(count), item_size
             )
-            if got == -1:
-                # print(f"GetRawInputDeviceList (list) failed: {ctypes.GetLastError()}", file=sys.stderr)
+            if result == UINT_ERROR:
                 return []
 
-            # --- 3. Iterate and Filter Keyboards (Type == 1) ---
-            for i in range(n_devices.value):
-                rid = p_raw_input_device_list[i]
-                if rid.dwType == RIM_TYPEKEYBOARD:
-                    # Get Device Name length (in characters for W version)
-                    size = ctypes.c_uint(0)
-                    ctypes.windll.user32.GetRawInputDeviceInfoW(
-                        rid.hDevice, RIDI_DEVICENAME, None, ctypes.byref(size)
-                    )
-                    if size.value > 0:
-                        # Get Device Name
-                        buffer = ctypes.create_unicode_buffer(size.value)
-                        res = ctypes.windll.user32.GetRawInputDeviceInfoW(
-                            rid.hDevice, RIDI_DEVICENAME, buffer, ctypes.byref(size)
-                        )
-                        if res != -1:
-                            name = buffer.value
-                            # Format: \\?\HID#VID_XXXX&PID_XXXX#...#{...}
-                            # Extract friendly part
-                            if "#" in name:
-                                parts = name.split("#")
-                                # Usually VID/PID is in part 1 or 2
-                                dev_id = parts[1] if len(parts) > 1 else name
-                                devices.append(f"- HID Device ({dev_id})")
-                            else:
-                                devices.append(f"- {name}")
+            for index in range(count.value):
+                item = raw_devices[index]
+                if item.dwType != RIM_TYPEKEYBOARD:
+                    continue
 
-        except Exception as e:
-            # print(f"Raw Input Enum Error: {e}", file=sys.stderr)
-            # Silently fail, return empty list (safe side: assume no external kb)
-            pass
+                char_count = wintypes.UINT(0)
+                result = user32.GetRawInputDeviceInfoW(
+                    item.hDevice,
+                    RIDI_DEVICENAME,
+                    None,
+                    ctypes.byref(char_count),
+                )
+                if result == UINT_ERROR or char_count.value == 0:
+                    continue
+
+                buffer = ctypes.create_unicode_buffer(char_count.value + 1)
+                result = user32.GetRawInputDeviceInfoW(
+                    item.hDevice,
+                    RIDI_DEVICENAME,
+                    ctypes.cast(buffer, wintypes.LPVOID),
+                    ctypes.byref(char_count),
+                )
+                if result == UINT_ERROR:
+                    continue
+
+                device_path = buffer.value
+                upper_path = device_path.upper()
+
+                # Exclude the common built-in PS/2 keyboard identifiers.
+                if "ACPI" in upper_path or "PNP0303" in upper_path:
+                    continue
+
+                # Keep likely external HID/USB keyboard devices.
+                if "HID" not in upper_path and "USB" not in upper_path:
+                    continue
+
+                # Avoid showing duplicate paths.
+                if device_path in seen:
+                    continue
+                seen.add(device_path)
+
+                parts = device_path.split("#")
+                device_id = parts[1] if len(parts) > 1 else device_path
+                devices.append(f"- HID/USB keyboard device ({device_id})")
+
+        except Exception:
+            # Failure to enumerate devices must not crash the application.
+            return []
+
         return devices
 
     @staticmethod
-    def reboot_system():
-        """Initiates immediate reboot using ExitWindowsEx."""
-        ctypes.windll.user32.ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG | EWX_HYBRID_SHUTDOWN, 0)
+    def reboot_system() -> bool:
+        """Ask Windows to reboot immediately."""
+        try:
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(
+                ["shutdown", "/r", "/t", "0"],
+                creationflags=creation_flags,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except Exception:
+            return False
 
+
+# ---------------------------------------------------------------------------
+# Application UI
+# ---------------------------------------------------------------------------
 
 class KeyboardApp(ctk.CTk):
     def __init__(self, lang: str = DEFAULT_LANG):
         super().__init__()
-        self.lang = lang
-        self.t = STRINGS[self.lang]
 
-        # Window Setup
-        icon_path = resource_path("icon.ico")
-        if os.path.exists(icon_path):
-            self.iconbitmap(icon_path)
+        self.lang = lang if lang in STRINGS else "en"
+        self.t = STRINGS[self.lang]
+        self._is_working = False
+
         self.title(self.t["title"])
         self.resizable(False, False)
 
-        screen_width = self.winfo_screenwidth()
-        screen_height = self.winfo_screenheight()
+        icon_path = resource_path("icon.ico")
+        if os.path.exists(icon_path):
+            try:
+                self.iconbitmap(icon_path)
+            except Exception:
+                pass
+
         window_width = 420
         window_height = 400
-        x = (screen_width - window_width) // 2
-        y = (screen_height - window_height) // 2 - 50
+        x = (self.winfo_screenwidth() - window_width) // 2
+        y = (self.winfo_screenheight() - window_height) // 2 - 50
         self.geometry(f"{window_width}x{window_height}+{x}+{y}")
 
-        # State
-        self.is_enabled = KeyboardService.get_keyboard_status()
-        self._operation_lock = threading.Lock()
-        self._is_working = False
+        try:
+            self.is_enabled = KeyboardService.get_keyboard_status()
+        except Exception as exc:
+            messagebox.showerror(
+                self.t["error_registry"].format(error=exc), self.t["title"], parent=self
+            )
+            self.is_enabled = True
 
-        # UI
         self._setup_ui()
         self._update_ui_state()
 
-    def _setup_ui(self):
+    def _setup_ui(self) -> None:
         self.main_frame = ctk.CTkFrame(self, corner_radius=15)
         self.main_frame.pack(pady=20, padx=20, fill="both", expand=True)
 
-        # Header
-        self.label = ctk.CTkLabel(self.main_frame, text=self.t["header"], font=("Segoe UI", 24, "bold"))
+        self.label = ctk.CTkLabel(
+            self.main_frame,
+            text=self.t["header"],
+            font=("Segoe UI", 24, "bold"),
+        )
         self.label.pack(pady=(25, 10))
 
-        # Status Indicator
         self.status_indicator = ctk.CTkLabel(
-            self.main_frame,
-            text="",
-            font=("Segoe UI", 16, "bold")
+            self.main_frame, text="", font=("Segoe UI", 16, "bold")
         )
         self.status_indicator.pack(pady=5)
 
-        # Switch
         self.switch_var = ctk.BooleanVar(value=self.is_enabled)
         self.switch = ctk.CTkSwitch(
             self.main_frame,
@@ -246,147 +371,185 @@ class KeyboardApp(ctk.CTk):
             font=("Segoe UI", 16),
             switch_width=60,
             switch_height=30,
-            corner_radius=15
+            corner_radius=15,
         )
         self.switch.pack(pady=30)
 
-        # Progress Spinner (Hidden initially)
-        self.spinner = ctk.CTkProgressBar(self.main_frame, mode="indeterminate", width=200)
+        self.spinner = ctk.CTkProgressBar(
+            self.main_frame, mode="indeterminate", width=200
+        )
 
-        # Hint
         self.hint = ctk.CTkLabel(
             self.main_frame,
             text=self.t["hint"],
             font=("Segoe UI", 11, "italic"),
-            text_color="gray"
+            text_color="gray",
         )
         self.hint.pack(side="bottom", pady=15)
 
-    def _update_ui_state(self):
-        """Updates labels, colors, switch text based on self.is_enabled and working state."""
+    def _update_ui_state(self) -> None:
         if self._is_working:
-            status_text = self.t["working"]
-            text_color = "#f39c12"  # Orange
+            self.status_indicator.configure(
+                text=self.t["working"], text_color="#f39c12"
+            )
             self.switch.configure(state="disabled", text="")
             if not self.spinner.winfo_ismapped():
                 self.spinner.pack(pady=10)
                 self.spinner.start()
+            return
+
+        self.spinner.stop()
+        self.spinner.pack_forget()
+        self.switch.configure(state="normal")
+
+        if self.is_enabled:
+            status_text = self.t["status_active"]
+            switch_text = self.t["switch_on"]
+            color = "#2ecc71"
         else:
-            self.spinner.stop()
-            self.spinner.pack_forget()
-            self.switch.configure(state="normal")
+            status_text = self.t["status_disabled"]
+            switch_text = self.t["switch_off"]
+            color = "#e74c3c"
 
-            if self.is_enabled:
-                status_text = self.t["status_active"]
-                text_color = "#2ecc71"  # Green
-                self.switch.configure(text=self.t["switch_on"])
-            else:
-                status_text = self.t["status_disabled"]
-                text_color = "#e74c3c"  # Red
-                self.switch.configure(text=self.t["switch_off"])
+        self.status_indicator.configure(text=status_text, text_color=color)
+        self.switch.configure(text=switch_text)
 
-            self.status_indicator.configure(text=status_text, text_color=text_color)
-
-    def _set_working(self, working: bool):
+    def _set_working(self, working: bool) -> None:
         self._is_working = working
         self._update_ui_state()
 
-    def _on_switch_toggle(self):
-        """Handles switch click. Runs safety check in background."""
+    def _on_switch_toggle(self) -> None:
         if self._is_working:
             return
 
-        new_state = self.switch_var.get()
+        target_state = bool(self.switch_var.get())
 
-        # If user tries to DISABLE (new_state == False), run safety check
-        if not new_state:
+        if not target_state:
             self._set_working(True)
-            threading.Thread(target=self._safety_check_and_apply, args=(new_state,), daemon=True).start()
+            threading.Thread(
+                target=self._safety_check_worker,
+                args=(target_state,),
+                daemon=True,
+            ).start()
         else:
-            # Enabling is safe, apply directly
-            self._apply_changes(new_state)
+            self._apply_changes(target_state)
 
-    def _safety_check_and_apply(self, target_state: bool):
-        """Background thread: Check external keyboards -> Show Dialog (Main Thread) -> Apply."""
-        ext_kbs = KeyboardService.get_external_keyboards()
+    def _safety_check_worker(self, target_state: bool) -> None:
+        devices = KeyboardService.get_external_keyboards()
+        try:
+            self.after(
+                0,
+                lambda: self._show_warning_dialog(devices, target_state),
+            )
+        except RuntimeError:
+            pass
 
-        # Schedule UI interaction on main thread
-        self.after(0, lambda: self._show_warning_dialog(ext_kbs, target_state))
-
-    def _show_warning_dialog(self, ext_kbs: List[str], target_state: bool):
-        """Runs on Main Thread."""
-        self._set_working(False)  # Stop spinner while dialog is open
+    def _show_warning_dialog(
+        self, devices: List[str], target_state: bool
+    ) -> None:
+        self._set_working(False)
 
         proceed = True
-        if len(ext_kbs) <= 1:
-            devices_str = "\n".join(ext_kbs) if ext_kbs else self.t["no_ext_kb"]
-            count = len(ext_kbs)
-            msg = self.t["warn_text"].format(count=count, devices=devices_str)
-            proceed = messagebox.askyesno(self.t["warn_title"], msg, parent=self)
+        if len(devices) <= 1:
+            device_text = "\n".join(devices) if devices else self.t["no_ext_kb"]
+            proceed = messagebox.askyesno(
+                self.t["warn_title"],
+                self.t["warn_text"].format(
+                    count=len(devices), devices=device_text
+                ),
+                parent=self,
+            )
 
         if not proceed:
-            # Revert switch visually
-            self.switch_var.set(not target_state)
+            self.switch_var.set(self.is_enabled)
             self._update_ui_state()
             return
 
-        # User confirmed -> Apply
         self._apply_changes(target_state)
 
-    def _apply_changes(self, state: bool):
-        """Applies registry change (Background) -> Updates UI (Main) -> Reboot Prompt."""
+    def _apply_changes(self, state: bool) -> None:
+        if self._is_working:
+            return
+
         self._set_working(True)
 
-        def worker():
+        def worker() -> None:
             success, error = KeyboardService.set_keyboard_state(state)
-            self.after(0, lambda: self._on_apply_result(success, error, state))
+            try:
+                self.after(
+                    0,
+                    lambda: self._on_apply_result(success, error, state),
+                )
+            except RuntimeError:
+                pass
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_apply_result(self, success: bool, error: Optional[str], state: bool):
+    def _on_apply_result(
+        self, success: bool, error: Optional[str], state: bool
+    ) -> None:
         self._set_working(False)
 
         if not success:
-            messagebox.showerror(self.t["error_admin"] if "Permission" in (error or "") else "Error",
-                                 self.t["error_registry"].format(error=error) if error else "Unknown error", parent=self)
-            self.switch_var.set(not state)  # Revert switch
-            self.is_enabled = not state
+            error_text = error or "Unknown error"
+            if "denied" in error_text.lower() or "access is denied" in error_text.lower():
+                title = self.t["error_admin"]
+            else:
+                title = self.t["title"]
+
+            messagebox.showerror(
+                title,
+                self.t["error_registry"].format(error=error_text),
+                parent=self,
+            )
+            self.switch_var.set(self.is_enabled)
             self._update_ui_state()
             return
 
-        # Success
         self.is_enabled = state
+        self.switch_var.set(state)
         self._update_ui_state()
 
-        if not state:  # If disabled, ask for reboot
-            answer = messagebox.askyesno(self.t["warn_title"], self.t["reboot_prompt"], parent=self)
-            if answer:
-                self.hint.configure(text=self.t["rebooting"], text_color="#e74c3c")
-                self.update_idletasks()
-                KeyboardService.reboot_system()
+        # Both enabling and disabling the driver require a reboot.
+        answer = messagebox.askyesno(
+            self.t["warn_title"], self.t["reboot_prompt"], parent=self
+        )
+        if answer:
+            self.hint.configure(
+                text=self.t["rebooting"], text_color="#e74c3c"
+            )
+            self.update_idletasks()
+            if not KeyboardService.reboot_system():
+                self.hint.configure(text=self.t["hint"], text_color="gray")
+                messagebox.showerror(
+                    self.t["title"],
+                    "Windows could not start the reboot process.",
+                    parent=self,
+                )
 
 
-def main():
+def main() -> None:
     set_app_id()
 
-    if is_admin():
-        ctk.set_appearance_mode("System")  # "Dark", "Light", "System"
-        ctk.set_default_color_theme("blue")  # "blue", "green", "dark-blue"
-        app = KeyboardApp()
-        app.mainloop()
-    else:
-        # Re-launch as Admin
-        script = os.path.abspath(sys.argv[0])
-        params = " ".join(f'"{arg}"' for arg in sys.argv[1:])
-        # Use pythonw.exe to avoid console window flash if possible
-        executable = sys.executable
-        if "python.exe" in executable.lower():
-            executable = executable.replace("python.exe", "pythonw.exe")
+    if not is_admin():
+        if not relaunch_as_admin():
+            # A UAC cancellation or ShellExecute failure leaves the app un-elevated.
+            try:
+                ctypes.windll.user32.MessageBoxW(
+                    None,
+                    STRINGS[DEFAULT_LANG]["uac_failed"],
+                    STRINGS[DEFAULT_LANG]["title"],
+                    0x10,
+                )
+            except Exception:
+                pass
+        return
 
-        ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", executable, f'"{script}" {params}', None, 1
-        )
-        sys.exit(0)
+    ctk.set_appearance_mode("System")
+    ctk.set_default_color_theme("blue")
+
+    app = KeyboardApp()
+    app.mainloop()
 
 
 if __name__ == "__main__":
