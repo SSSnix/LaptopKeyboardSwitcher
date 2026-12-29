@@ -27,6 +27,9 @@ UINT_ERROR = 0xFFFFFFFF
 
 APP_ID = "sssnix.KB-Switcher.v1.2"
 
+# Exact touchpad device reported by Get-PnpDevice on the user's laptop.
+TOUCHPAD_INSTANCE_ID = r"HID\PNP0C50&COL02\4&16F1EAF4&0&0001"
+
 # Service Control Manager constants. We use these to inspect the currently
 # loaded driver, rather than assuming that a registry edit applies immediately.
 SC_MANAGER_CONNECT = 0x0001
@@ -78,6 +81,13 @@ STRINGS = {
         "rebooting": "Rebooting...",
         "uac_failed": "Could not request administrator permissions.",
         "uac_cancelled": "Administrator permission was not granted.",
+        "touchpad_caption": "TOUCHPAD",
+        "touchpad_active": "Touchpad is enabled",
+        "touchpad_disabled": "Touchpad is disabled",
+        "touchpad_unknown": "Could not determine touchpad state",
+        "touchpad_working": "Changing touchpad state...",
+        "touchpad_error": "Could not change touchpad state:\n{error}",
+        "touchpad_confirm_disable": "Disable the touchpad? You may need an external mouse to turn it back on.",
     },
     "ru": {
         "title": "KB-Switcher",
@@ -104,6 +114,13 @@ STRINGS = {
         "rebooting": "Перезагрузка...",
         "uac_failed": "Не удалось запросить права администратора.",
         "uac_cancelled": "Права администратора не были предоставлены.",
+        "touchpad_caption": "ТАЧПАД",
+        "touchpad_active": "Тачпад включён",
+        "touchpad_disabled": "Тачпад отключён",
+        "touchpad_unknown": "Не удалось определить состояние тачпада",
+        "touchpad_working": "Изменение состояния тачпада...",
+        "touchpad_error": "Не удалось изменить состояние тачпада:\n{error}",
+        "touchpad_confirm_disable": "Отключить тачпад? Для повторного включения может понадобиться внешняя мышь.",
     },
 }
 
@@ -385,6 +402,68 @@ class KeyboardService:
         return devices
 
     @staticmethod
+    def _run_powershell(script: str) -> subprocess.CompletedProcess:
+        """Run a short PowerShell command without opening a console window."""
+        encoded = __import__("base64").b64encode(
+            script.encode("utf-16le")
+        ).decode("ascii")
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        return subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            creationflags=creation_flags,
+        )
+
+    @classmethod
+    def get_touchpad_status(cls) -> Optional[bool]:
+        """Return True if enabled, False if PnP-disabled, None if unknown."""
+        script = (
+            "$d = Get-PnpDevice -InstanceId '" + TOUCHPAD_INSTANCE_ID + "' -ErrorAction Stop; "
+            "$p = Get-PnpDeviceProperty -InstanceId '" + TOUCHPAD_INSTANCE_ID + "' "
+            "-KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue; "
+            "if ($null -eq $p) { Write-Output 'UNKNOWN' } "
+            "elseif ([int]$p.Data -eq 22) { Write-Output 'DISABLED' } "
+            "elseif ([int]$p.Data -eq 0) { Write-Output 'ENABLED' } "
+            "else { Write-Output ('PROBLEM:' + [int]$p.Data) }"
+        )
+        try:
+            result = cls._run_powershell(script)
+            if result.returncode != 0:
+                return None
+            output = result.stdout.strip().splitlines()[-1].strip() if result.stdout.strip() else ""
+            if output == "ENABLED":
+                return True
+            if output == "DISABLED":
+                return False
+            return None
+        except Exception:
+            return None
+
+    @classmethod
+    def set_touchpad_status(cls, enabled: bool) -> Tuple[bool, Optional[str]]:
+        cmd = "Enable-PnpDevice" if enabled else "Disable-PnpDevice"
+        script = (
+            f"{cmd} -InstanceId '{TOUCHPAD_INSTANCE_ID}' -Confirm:$false -ErrorAction Stop; "
+            "Start-Sleep -Milliseconds 700; "
+            "$p = Get-PnpDeviceProperty -InstanceId '" + TOUCHPAD_INSTANCE_ID + "' "
+            "-KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction SilentlyContinue; "
+            "if ($null -eq $p) { exit 3 }; "
+            "if (([int]$p.Data -eq 22) -ne " + ("$true" if not enabled else "$false") + ") { exit 4 }; exit 0"
+        )
+        try:
+            result = cls._run_powershell(script)
+            if result.returncode == 0:
+                return True, None
+            detail = result.stderr.strip() or result.stdout.strip() or f"PowerShell exit code: {result.returncode}"
+            return False, detail
+        except Exception as exc:
+            return False, str(exc)
+
+    @staticmethod
     def reboot_system() -> bool:
         """Ask Windows to reboot immediately."""
         try:
@@ -437,7 +516,7 @@ class KeyboardApp(ctk.CTk):
             except Exception:
                 pass
 
-        window_width, window_height = 460, 470
+        window_width, window_height = 460, 650
         x = (self.winfo_screenwidth() - window_width) // 2
         y = (self.winfo_screenheight() - window_height) // 2 - 35
         self.geometry(f"{window_width}x{window_height}+{x}+{y}")
@@ -466,6 +545,7 @@ class KeyboardApp(ctk.CTk):
 
         # SCM status = state of the driver in the current Windows session.
         self.runtime_enabled = KeyboardService.get_runtime_keyboard_status()
+        self.touchpad_enabled = KeyboardService.get_touchpad_status()
 
         self._setup_ui()
         self._update_ui_state()
@@ -600,6 +680,32 @@ class KeyboardApp(ctk.CTk):
         )
         self.switch.pack()  # No text or label underneath the switch.
 
+        # Independent touchpad control card.
+        self.touchpad_card = ctk.CTkFrame(
+            self.main_frame, fg_color=self.SURFACE_ALT, corner_radius=17,
+            border_width=1, border_color=self.BORDER,
+        )
+        self.touchpad_card.pack(fill="x", padx=22, pady=(22, 0))
+        ctk.CTkLabel(
+            self.touchpad_card, text=self.t["touchpad_caption"],
+            font=self.font_small, text_color=self.MUTED,
+        ).pack(anchor="w", padx=18, pady=(14, 4))
+        self.touchpad_status = ctk.CTkLabel(
+            self.touchpad_card, text="", font=ctk.CTkFont(
+                family=self.FONT_FAMILY, size=16, weight="bold"
+            ), text_color=self.TEXT, anchor="w",
+        )
+        self.touchpad_status.pack(anchor="w", padx=18, pady=(0, 7))
+        self.touchpad_var = ctk.BooleanVar(value=self.touchpad_enabled is True)
+        self.touchpad_switch = ctk.CTkSwitch(
+            self.touchpad_card, text="", variable=self.touchpad_var,
+            command=self._on_touchpad_toggle, width=66, height=34,
+            switch_width=58, switch_height=30, corner_radius=16,
+            progress_color=self.ACCENT, button_color="#F4F7FA",
+            button_hover_color="#DCE5EE", fg_color="#40516A",
+        )
+        self.touchpad_switch.pack(pady=(0, 13))
+
         self.spinner = ctk.CTkProgressBar(
             self.main_frame,
             mode="indeterminate",
@@ -660,6 +766,8 @@ class KeyboardApp(ctk.CTk):
                 text_color=self.AMBER,
             )
             self.switch.configure(state="disabled")
+            self.touchpad_switch.configure(state="disabled")
+            self.touchpad_status.configure(text=self.t["touchpad_working"], text_color=self.AMBER)
             self.hint.configure(
                 text=self.t["pending"],
                 text_color=self.AMBER,
@@ -672,6 +780,17 @@ class KeyboardApp(ctk.CTk):
         self.spinner.stop()
         self.spinner.pack_forget()
         self.switch.configure(state="normal")
+        self.touchpad_switch.configure(state="normal")
+
+        if self.touchpad_enabled is True:
+            self.touchpad_status.configure(text=self.t["touchpad_active"], text_color=self.GREEN)
+            self.touchpad_var.set(True)
+        elif self.touchpad_enabled is False:
+            self.touchpad_status.configure(text=self.t["touchpad_disabled"], text_color=self.RED)
+            self.touchpad_var.set(False)
+        else:
+            self.touchpad_status.configure(text=self.t["touchpad_unknown"], text_color=self.AMBER)
+            self.touchpad_var.set(False)
 
         if self.runtime_enabled is True:
             status_text = self.t["runtime_active"]
@@ -817,6 +936,51 @@ class KeyboardApp(ctk.CTk):
                     parent=self,
                 )
                 self._update_ui_state()
+
+    def _on_touchpad_toggle(self) -> None:
+        if self._is_working:
+            return
+        target_state = bool(self.touchpad_var.get())
+        if not target_state:
+            proceed = messagebox.askyesno(
+                self.t["warn_title"], self.t["touchpad_confirm_disable"], parent=self
+            )
+            if not proceed:
+                self.touchpad_var.set(self.touchpad_enabled is True)
+                return
+        self._set_working(True)
+
+        def worker() -> None:
+            success, error = KeyboardService.set_touchpad_status(target_state)
+            actual_state = KeyboardService.get_touchpad_status() if success else self.touchpad_enabled
+            try:
+                self.after(0, lambda: self._on_touchpad_result(success, error, target_state, actual_state))
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_touchpad_result(
+        self, success: bool, error: Optional[str], requested_state: bool,
+        actual_state: Optional[bool],
+    ) -> None:
+        self._set_working(False)
+        if not success:
+            messagebox.showerror(
+                self.t["title"],
+                self.t["touchpad_error"].format(error=error or "Unknown error"),
+                parent=self,
+            )
+            self.touchpad_var.set(self.touchpad_enabled is True)
+            self._update_ui_state()
+            return
+        self.touchpad_enabled = actual_state
+        self._update_ui_state()
+        if actual_state is None or actual_state != requested_state:
+            messagebox.showwarning(
+                self.t["title"], self.t["touchpad_unknown"], parent=self
+            )
+
 
 def main() -> None:
     set_app_id()
