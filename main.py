@@ -27,6 +27,30 @@ UINT_ERROR = 0xFFFFFFFF
 
 APP_ID = "sssnix.KB-Switcher.v1.2"
 
+# Service Control Manager constants. We use these to inspect the currently
+# loaded driver, rather than assuming that a registry edit applies immediately.
+SC_MANAGER_CONNECT = 0x0001
+SERVICE_QUERY_STATUS = 0x0004
+SC_STATUS_PROCESS_INFO = 0
+
+
+class SERVICE_STATUS_PROCESS(ctypes.Structure):
+    _fields_ = [
+        ("dwServiceType", wintypes.DWORD),
+        ("dwCurrentState", wintypes.DWORD),
+        ("dwControlsAccepted", wintypes.DWORD),
+        ("dwWin32ExitCode", wintypes.DWORD),
+        ("dwServiceSpecificExitCode", wintypes.DWORD),
+        ("dwCheckPoint", wintypes.DWORD),
+        ("dwWaitHint", wintypes.DWORD),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwServiceFlags", wintypes.DWORD),
+    ]
+
+
+SERVICE_STOPPED = 1
+SERVICE_RUNNING = 4
+
 
 STRINGS = {
     "en": {
@@ -199,6 +223,75 @@ class KeyboardService:
         return value != SERVICE_DISABLED
 
     @staticmethod
+    def get_runtime_keyboard_status() -> Optional[bool]:
+        """
+        Return the current i8042prt driver service state:
+        True = running, False = stopped, None = status could not be queried.
+
+        This is deliberately separate from the registry Start value, which
+        only configures startup behaviour and does not prove the driver has
+        already started or stopped in the current Windows session.
+        """
+        advapi32 = ctypes.windll.advapi32
+
+        advapi32.OpenSCManagerW.argtypes = [
+            wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD
+        ]
+        advapi32.OpenSCManagerW.restype = wintypes.HANDLE
+
+        advapi32.OpenServiceW.argtypes = [
+            wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD
+        ]
+        advapi32.OpenServiceW.restype = wintypes.HANDLE
+
+        advapi32.QueryServiceStatusEx.argtypes = [
+            wintypes.HANDLE,
+            wintypes.INT,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi32.QueryServiceStatusEx.restype = wintypes.BOOL
+
+        advapi32.CloseServiceHandle.argtypes = [wintypes.HANDLE]
+        advapi32.CloseServiceHandle.restype = wintypes.BOOL
+
+        scm = advapi32.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
+        if not scm:
+            return None
+
+        service = None
+        try:
+            service = advapi32.OpenServiceW(
+                scm, "i8042prt", SERVICE_QUERY_STATUS
+            )
+            if not service:
+                return None
+
+            status = SERVICE_STATUS_PROCESS()
+            bytes_needed = wintypes.DWORD(0)
+            ok = advapi32.QueryServiceStatusEx(
+                service,
+                SC_STATUS_PROCESS_INFO,
+                ctypes.byref(status),
+                ctypes.sizeof(status),
+                ctypes.byref(bytes_needed),
+            )
+            if not ok:
+                return None
+
+            if status.dwCurrentState == SERVICE_RUNNING:
+                return True
+            if status.dwCurrentState == SERVICE_STOPPED:
+                return False
+            # Start-pending, stop-pending, paused, etc. are not a stable state.
+            return None
+        finally:
+            if service:
+                advapi32.CloseServiceHandle(service)
+            advapi32.CloseServiceHandle(scm)
+
+    @staticmethod
     def set_keyboard_state(enabled: bool) -> Tuple[bool, Optional[str]]:
         value = SERVICE_ENABLED if enabled else SERVICE_DISABLED
 
@@ -312,15 +405,30 @@ class KeyboardService:
 # ---------------------------------------------------------------------------
 
 class KeyboardApp(ctk.CTk):
+    """Modern compact interface for KB-Switcher."""
+
+    FONT_FAMILY = "Aptos"
+    BG = "#0B1220"
+    SURFACE = "#121D2E"
+    SURFACE_ALT = "#172438"
+    BORDER = "#26364B"
+    TEXT = "#F3F6FB"
+    MUTED = "#91A1B7"
+    ACCENT = "#48C7B5"
+    GREEN = "#42D6A4"
+    RED = "#FF6B78"
+    AMBER = "#F4B860"
+
     def __init__(self, lang: str = DEFAULT_LANG):
         super().__init__()
 
         self.lang = lang if lang in STRINGS else "en"
-        self.t = STRINGS[self.lang]
+        self.t = self._make_strings()
         self._is_working = False
 
         self.title(self.t["title"])
         self.resizable(False, False)
+        self.configure(fg_color=self.BG)
 
         icon_path = resource_path("icon.ico")
         if os.path.exists(icon_path):
@@ -329,72 +437,235 @@ class KeyboardApp(ctk.CTk):
             except Exception:
                 pass
 
-        window_width = 420
-        window_height = 400
+        window_width, window_height = 460, 470
         x = (self.winfo_screenwidth() - window_width) // 2
-        y = (self.winfo_screenheight() - window_height) // 2 - 50
+        y = (self.winfo_screenheight() - window_height) // 2 - 35
         self.geometry(f"{window_width}x{window_height}+{x}+{y}")
 
+        self.font_small = ctk.CTkFont(family=self.FONT_FAMILY, size=11)
+        self.font_heading = ctk.CTkFont(
+            family=self.FONT_FAMILY, size=25, weight="bold"
+        )
+        self.font_brand = ctk.CTkFont(
+            family=self.FONT_FAMILY, size=12, weight="bold"
+        )
+        self.font_status = ctk.CTkFont(
+            family=self.FONT_FAMILY, size=18, weight="bold"
+        )
+
+        # Registry value = desired state after the next boot.
         try:
-            self.is_enabled = KeyboardService.get_keyboard_status()
+            self.configured_enabled = KeyboardService.get_keyboard_status()
         except Exception as exc:
             messagebox.showerror(
-                self.t["error_registry"].format(error=exc), self.t["title"], parent=self
+                self.t["title"],
+                self.t["error_registry"].format(error=exc),
+                parent=self,
             )
-            self.is_enabled = True
+            self.configured_enabled = True
+
+        # SCM status = state of the driver in the current Windows session.
+        self.runtime_enabled = KeyboardService.get_runtime_keyboard_status()
 
         self._setup_ui()
         self._update_ui_state()
 
-    def _setup_ui(self) -> None:
-        self.main_frame = ctk.CTkFrame(self, corner_radius=15)
-        self.main_frame.pack(pady=20, padx=20, fill="both", expand=True)
+    def _make_strings(self):
+        strings = dict(STRINGS[self.lang])
+        if self.lang == "ru":
+            strings.update({
+                "card_title": "СОСТОЯНИЕ В ТЕКУЩЕМ СЕАНСЕ",
+                "runtime_active": "Встроенная клавиатура активна",
+                "runtime_disabled": "Встроенная клавиатура неактивна",
+                "runtime_unknown": "Не удалось определить состояние",
+                "pending": "Изменение сохранено. Требуется перезагрузка.",
+                "no_pending": "Состояние соответствует текущей настройке.",
+                "working": "Сохранение настройки...",
+                "switch_caption": "ВСТРОЕННАЯ КЛАВИАТУРА",
+            })
+        else:
+            strings.update({
+                "card_title": "CURRENT SESSION STATUS",
+                "runtime_active": "Internal keyboard is active",
+                "runtime_disabled": "Internal keyboard is inactive",
+                "runtime_unknown": "Could not determine current state",
+                "pending": "Setting saved. Restart required to apply it.",
+                "no_pending": "Current state matches the saved setting.",
+                "working": "Saving setting...",
+                "switch_caption": "INTERNAL KEYBOARD",
+            })
+        return strings
 
-        self.label = ctk.CTkLabel(
-            self.main_frame,
-            text=self.t["header"],
-            font=("Segoe UI", 24, "bold"),
+    def _setup_ui(self) -> None:
+        self.main_frame = ctk.CTkFrame(
+            self,
+            fg_color=self.SURFACE,
+            corner_radius=22,
+            border_width=1,
+            border_color=self.BORDER,
         )
-        self.label.pack(pady=(25, 10))
+        self.main_frame.pack(fill="both", expand=True, padx=18, pady=18)
+
+        top_row = ctk.CTkFrame(self.main_frame, fg_color="transparent")
+        top_row.pack(fill="x", padx=24, pady=(22, 0))
+
+        brand_icon = ctk.CTkLabel(
+            top_row,
+            text="⌨",
+            width=38,
+            height=38,
+            corner_radius=12,
+            fg_color=self.SURFACE_ALT,
+            text_color=self.ACCENT,
+            font=ctk.CTkFont(
+                family=self.FONT_FAMILY, size=20, weight="bold"
+            ),
+        )
+        brand_icon.pack(side="left")
+
+        brand_text = ctk.CTkFrame(top_row, fg_color="transparent")
+        brand_text.pack(side="left", padx=(11, 0))
+
+        ctk.CTkLabel(
+            brand_text,
+            text="KB-SWITCHER",
+            font=self.font_brand,
+            text_color=self.MUTED,
+        ).pack(anchor="w")
+
+        ctk.CTkLabel(
+            brand_text,
+            text=self.t["header"],
+            font=self.font_heading,
+            text_color=self.TEXT,
+        ).pack(anchor="w", pady=(1, 0))
+
+        # One status card and exactly one state text.
+        self.status_card = ctk.CTkFrame(
+            self.main_frame,
+            fg_color=self.SURFACE_ALT,
+            corner_radius=17,
+            border_width=1,
+            border_color=self.BORDER,
+        )
+        self.status_card.pack(fill="x", padx=22, pady=(27, 0))
+
+        ctk.CTkLabel(
+            self.status_card,
+            text=self.t["card_title"],
+            font=self.font_small,
+            text_color=self.MUTED,
+        ).pack(anchor="w", padx=18, pady=(16, 5))
 
         self.status_indicator = ctk.CTkLabel(
-            self.main_frame, text="", font=("Segoe UI", 16, "bold")
+            self.status_card,
+            text="",
+            font=self.font_status,
+            text_color=self.TEXT,
+            anchor="w",
+            justify="left",
+            wraplength=340,
         )
-        self.status_indicator.pack(pady=5)
+        self.status_indicator.pack(
+            anchor="w", fill="x", padx=18, pady=(0, 17)
+        )
 
-        self.switch_var = ctk.BooleanVar(value=self.is_enabled)
+        switch_area = ctk.CTkFrame(
+            self.main_frame, fg_color="transparent"
+        )
+        switch_area.pack(fill="x", padx=22, pady=(25, 0))
+
+        ctk.CTkLabel(
+            switch_area,
+            text=self.t["switch_caption"],
+            font=self.font_small,
+            text_color=self.MUTED,
+        ).pack(pady=(0, 13))
+
+        self.switch_var = ctk.BooleanVar(value=self.configured_enabled)
         self.switch = ctk.CTkSwitch(
-            self.main_frame,
+            switch_area,
             text="",
             command=self._on_switch_toggle,
             variable=self.switch_var,
-            font=("Segoe UI", 16),
-            switch_width=60,
+            width=66,
+            height=34,
+            switch_width=58,
             switch_height=30,
-            corner_radius=15,
+            corner_radius=16,
+            progress_color=self.ACCENT,
+            button_color="#F4F7FA",
+            button_hover_color="#DCE5EE",
+            fg_color="#40516A",
         )
-        self.switch.pack(pady=30)
+        self.switch.pack()  # No text or label underneath the switch.
 
         self.spinner = ctk.CTkProgressBar(
-            self.main_frame, mode="indeterminate", width=200
+            self.main_frame,
+            mode="indeterminate",
+            width=180,
+            height=4,
+            corner_radius=4,
+            progress_color=self.ACCENT,
+            fg_color=self.SURFACE_ALT,
         )
 
-        self.hint = ctk.CTkLabel(
+        self.info_card = ctk.CTkFrame(
             self.main_frame,
-            text=self.t["hint"],
-            font=("Segoe UI", 11, "italic"),
-            text_color="gray",
+            fg_color="#101A29",
+            corner_radius=13,
+            border_width=1,
+            border_color=self.BORDER,
         )
-        self.hint.pack(side="bottom", pady=15)
+        self.info_card.pack(
+            fill="x", padx=22, side="bottom", pady=(20, 18)
+        )
+
+        ctk.CTkLabel(
+            self.info_card,
+            text="↻",
+            text_color=self.ACCENT,
+            font=ctk.CTkFont(
+                family=self.FONT_FAMILY, size=19, weight="bold"
+            ),
+            width=24,
+        ).pack(side="left", padx=(13, 5), pady=12)
+
+        self.hint = ctk.CTkLabel(
+            self.info_card,
+            text="",
+            font=self.font_small,
+            text_color=self.MUTED,
+            justify="left",
+            anchor="w",
+            wraplength=315,
+        )
+        self.hint.pack(
+            side="left", padx=(2, 12), pady=12,
+            fill="x", expand=True
+        )
+
+    def _has_pending_change(self) -> bool:
+        # If runtime state cannot be queried, don't claim the requested setting
+        # is already active. The hint will explicitly say a restart is needed.
+        return (
+            self.runtime_enabled is None
+            or self.runtime_enabled != self.configured_enabled
+        )
 
     def _update_ui_state(self) -> None:
         if self._is_working:
             self.status_indicator.configure(
-                text=self.t["working"], text_color="#f39c12"
+                text=self.t["working"],
+                text_color=self.AMBER,
             )
-            self.switch.configure(state="disabled", text="")
+            self.switch.configure(state="disabled")
+            self.hint.configure(
+                text=self.t["pending"],
+                text_color=self.AMBER,
+            )
             if not self.spinner.winfo_ismapped():
-                self.spinner.pack(pady=10)
+                self.spinner.pack(pady=(13, 0))
                 self.spinner.start()
             return
 
@@ -402,17 +673,31 @@ class KeyboardApp(ctk.CTk):
         self.spinner.pack_forget()
         self.switch.configure(state="normal")
 
-        if self.is_enabled:
-            status_text = self.t["status_active"]
-            switch_text = self.t["switch_on"]
-            color = "#2ecc71"
+        if self.runtime_enabled is True:
+            status_text = self.t["runtime_active"]
+            status_color = self.GREEN
+        elif self.runtime_enabled is False:
+            status_text = self.t["runtime_disabled"]
+            status_color = self.RED
         else:
-            status_text = self.t["status_disabled"]
-            switch_text = self.t["switch_off"]
-            color = "#e74c3c"
+            status_text = self.t["runtime_unknown"]
+            status_color = self.AMBER
 
-        self.status_indicator.configure(text=status_text, text_color=color)
-        self.switch.configure(text=switch_text)
+        self.status_indicator.configure(
+            text=status_text,
+            text_color=status_color,
+        )
+
+        if self._has_pending_change():
+            self.hint.configure(
+                text=self.t["pending"],
+                text_color=self.AMBER,
+            )
+        else:
+            self.hint.configure(
+                text=self.t["no_pending"],
+                text_color=self.MUTED,
+            )
 
     def _set_working(self, working: bool) -> None:
         self._is_working = working
@@ -451,7 +736,9 @@ class KeyboardApp(ctk.CTk):
 
         proceed = True
         if len(devices) <= 1:
-            device_text = "\n".join(devices) if devices else self.t["no_ext_kb"]
+            device_text = (
+                "\n".join(devices) if devices else self.t["no_ext_kb"]
+            )
             proceed = messagebox.askyesno(
                 self.t["warn_title"],
                 self.t["warn_text"].format(
@@ -461,7 +748,7 @@ class KeyboardApp(ctk.CTk):
             )
 
         if not proceed:
-            self.switch_var.set(self.is_enabled)
+            self.switch_var.set(self.configured_enabled)
             self._update_ui_state()
             return
 
@@ -492,41 +779,44 @@ class KeyboardApp(ctk.CTk):
 
         if not success:
             error_text = error or "Unknown error"
-            if "denied" in error_text.lower() or "access is denied" in error_text.lower():
-                title = self.t["error_admin"]
-            else:
-                title = self.t["title"]
-
             messagebox.showerror(
-                title,
+                self.t["title"],
                 self.t["error_registry"].format(error=error_text),
                 parent=self,
             )
-            self.switch_var.set(self.is_enabled)
+            self.switch_var.set(self.configured_enabled)
             self._update_ui_state()
             return
 
-        self.is_enabled = state
+        # The registry now contains the desired state for the NEXT boot.
+        # Do not change runtime_enabled: the driver in this Windows session
+        # has not been restarted and may still be active/inactive as before.
+        self.configured_enabled = state
         self.switch_var.set(state)
+
+        # Refresh the live service state independently; never infer it from
+        # the registry value that was just changed.
+        self.runtime_enabled = KeyboardService.get_runtime_keyboard_status()
         self._update_ui_state()
 
-        # Both enabling and disabling the driver require a reboot.
         answer = messagebox.askyesno(
-            self.t["warn_title"], self.t["reboot_prompt"], parent=self
+            self.t["warn_title"],
+            self.t["reboot_prompt"],
+            parent=self,
         )
         if answer:
             self.hint.configure(
-                text=self.t["rebooting"], text_color="#e74c3c"
+                text=self.t["rebooting"],
+                text_color=self.RED,
             )
             self.update_idletasks()
             if not KeyboardService.reboot_system():
-                self.hint.configure(text=self.t["hint"], text_color="gray")
                 messagebox.showerror(
                     self.t["title"],
                     "Windows could not start the reboot process.",
                     parent=self,
                 )
-
+                self._update_ui_state()
 
 def main() -> None:
     set_app_id()
